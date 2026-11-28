@@ -1,67 +1,119 @@
-import { query } from "../client.js";
+import { query, withTransaction } from "../client.js";
 import { ProbeResult } from "@netscopex/contracts";
 
-export class ProbeResultRepository {
-  async insert(result: {
-    jobId: string;
-    monitorId: string;
-    probeRegion: string;
-    workerId: string;
-    statusCode: number | null;
-    success: boolean;
-    timing: {
-      dnsLookupMs: number;
-      tcpConnectionMs: number;
-      tlsHandshakeMs: number;
-      ttfbMs: number;
-      contentDownloadMs: number;
-      totalDurationMs: number;
-    };
-    headers: Record<string, string>;
-    bodyPreview?: string;
-    error?: {
-      classification: string;
-      message: string;
-      code?: string;
-      details?: Record<string, unknown>;
-    };
-    traceId?: string;
-    spanId?: string;
-    executedAt: Date;
-  }): Promise<ProbeResult> {
-    const res = await query<any>(
-      `
-      INSERT INTO probe_results (
-        job_id, monitor_id, probe_region, worker_id, status_code,
-        success, timing, headers, body_preview, error,
-        trace_id, span_id, executed_at
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-      ON CONFLICT (job_id) DO UPDATE SET
-        success = EXCLUDED.success,
-        timing = EXCLUDED.timing,
-        status_code = EXCLUDED.status_code,
-        error = EXCLUDED.error
-      RETURNING *;
-    `,
-      [
-        result.jobId,
-        result.monitorId,
-        result.probeRegion,
-        result.workerId,
-        result.statusCode,
-        result.success,
-        JSON.stringify(result.timing),
-        JSON.stringify(result.headers),
-        result.bodyPreview || null,
-        result.error ? JSON.stringify(result.error) : null,
-        result.traceId || null,
-        result.spanId || null,
-        result.executedAt.toISOString(),
-      ]
-    );
+export interface ProbeResultInput {
+  jobId: string;
+  monitorId: string;
+  probeRegion: string;
+  workerId: string;
+  statusCode: number | null;
+  success: boolean;
+  timing: {
+    dnsLookupMs: number;
+    tcpConnectionMs: number;
+    tlsHandshakeMs: number;
+    ttfbMs: number;
+    contentDownloadMs: number;
+    totalDurationMs: number;
+  };
+  headers: Record<string, string>;
+  bodyPreview?: string;
+  error?: {
+    classification: string;
+    message: string;
+    code?: string;
+    details?: Record<string, unknown>;
+  };
+  traceId?: string;
+  spanId?: string;
+  executedAt: Date;
+}
 
+const INSERT_PROBE_RESULT_SQL = `
+  INSERT INTO probe_results (
+    job_id, monitor_id, probe_region, worker_id, status_code,
+    success, timing, headers, body_preview, error,
+    trace_id, span_id, executed_at
+  )
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+  ON CONFLICT (job_id) DO UPDATE SET
+    probe_region = EXCLUDED.probe_region,
+    worker_id = EXCLUDED.worker_id,
+    status_code = EXCLUDED.status_code,
+    success = EXCLUDED.success,
+    timing = EXCLUDED.timing,
+    headers = EXCLUDED.headers,
+    body_preview = EXCLUDED.body_preview,
+    error = EXCLUDED.error,
+    trace_id = EXCLUDED.trace_id,
+    span_id = EXCLUDED.span_id,
+    executed_at = EXCLUDED.executed_at
+  RETURNING *;
+`;
+
+function probeResultParams(result: ProbeResultInput): unknown[] {
+  return [
+    result.jobId,
+    result.monitorId,
+    result.probeRegion,
+    result.workerId,
+    result.statusCode,
+    result.success,
+    JSON.stringify(result.timing),
+    JSON.stringify(result.headers),
+    result.bodyPreview || null,
+    result.error ? JSON.stringify(result.error) : null,
+    result.traceId || null,
+    result.spanId || null,
+    result.executedAt.toISOString(),
+  ];
+}
+
+export class ProbeResultRepository {
+  async insert(result: ProbeResultInput): Promise<ProbeResult> {
+    const res = await query<any>(
+      INSERT_PROBE_RESULT_SQL,
+      probeResultParams(result)
+    );
     return this.mapRow(res.rows[0]);
+  }
+
+  /**
+   * Persist a probe result and complete its job only while this exact lease
+   * attempt is still valid. Both writes commit or roll back together.
+   */
+  async insertAndCompleteLease(
+    result: ProbeResultInput,
+    lease: { workerId: string; attempt: number }
+  ): Promise<ProbeResult | null> {
+    return withTransaction(async (client) => {
+      const completed = await client.query(
+        `
+        UPDATE probe_jobs
+        SET status = 'COMPLETED',
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            updated_at = NOW()
+        WHERE id = $1
+          AND status = 'LEASED'
+          AND lease_owner = $2
+          AND attempt = $3
+          AND lease_expires_at > NOW()
+        RETURNING id;
+      `,
+        [result.jobId, lease.workerId, lease.attempt]
+      );
+
+      if ((completed.rowCount ?? 0) === 0) {
+        return null;
+      }
+
+      const inserted = await client.query<any>(
+        INSERT_PROBE_RESULT_SQL,
+        probeResultParams(result)
+      );
+      return this.mapRow(inserted.rows[0]);
+    });
   }
 
   async listByMonitor(monitorId: string, limit = 50, since?: Date): Promise<ProbeResult[]> {

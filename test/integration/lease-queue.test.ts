@@ -4,13 +4,34 @@ import {
   closeDbPool,
   runMigrations,
   ProbeJobRepository,
+  ProbeResultRepository,
   MonitorRepository,
 } from "@netscopex/database";
 
 describe("Durable Queue & Lease Lifecycle Integration", () => {
   const jobRepo = new ProbeJobRepository();
+  const resultRepo = new ProbeResultRepository();
   const monitorRepo = new MonitorRepository();
   let monitorId: string;
+
+  const makeProbeResult = (jobId: string, workerId: string) => ({
+    jobId,
+    monitorId,
+    probeRegion: "us-east-local",
+    workerId,
+    statusCode: 200,
+    success: true,
+    timing: {
+      dnsLookupMs: 1,
+      tcpConnectionMs: 1,
+      tlsHandshakeMs: 1,
+      ttfbMs: 2,
+      contentDownloadMs: 1,
+      totalDurationMs: 6,
+    },
+    headers: {},
+    executedAt: new Date(),
+  });
 
   beforeAll(async () => {
     // Run schema migrations on test database
@@ -91,7 +112,7 @@ describe("Durable Queue & Lease Lifecycle Integration", () => {
     expect(matched?.targetRegion).toBe("us-east-local");
 
     // Completing the job
-    const completed = await jobRepo.completeJob(jobId!, "worker-node-1");
+    const completed = await jobRepo.completeJob(jobId!, "worker-node-1", matched!.attempt);
     expect(completed).toBe(true);
   });
 
@@ -120,5 +141,75 @@ describe("Durable Queue & Lease Lifecycle Integration", () => {
     );
     expect(checkRes.rows[0].status).toBe("PENDING");
     expect(checkRes.rows[0].lease_owner).toBeNull();
+
+    // Reclaim the job with the same worker ID to model a still-running worker
+    // polling again after its previous lease expired.
+    const reclaimedJobs = await jobRepo.pollAndLease(
+      "crashed-worker-node",
+      "us-east-local",
+      10,
+      30000
+    );
+    const reclaimed = reclaimedJobs.find((job) => job.id === expiredJobId);
+    expect(reclaimed?.attempt).toBe(1);
+
+    // Worker ID alone is not sufficient: every mutation must carry the current
+    // attempt token, and stale results must not be persisted.
+    expect(await jobRepo.renewLease(expiredJobId, "crashed-worker-node", 0)).toBe(false);
+    expect(await jobRepo.failJob(expiredJobId, "crashed-worker-node", 0)).toBe(false);
+    expect(await jobRepo.completeJob(expiredJobId, "crashed-worker-node", 0)).toBe(false);
+    const staleResult = await resultRepo.insertAndCompleteLease(
+      makeProbeResult(expiredJobId, "crashed-worker-node"),
+      { workerId: "crashed-worker-node", attempt: 0 }
+    );
+    expect(staleResult).toBeNull();
+
+    expect(await jobRepo.renewLease(expiredJobId, "crashed-worker-node", reclaimed!.attempt)).toBe(true);
+    const savedResult = await resultRepo.insertAndCompleteLease(
+      makeProbeResult(expiredJobId, "crashed-worker-node"),
+      { workerId: "crashed-worker-node", attempt: reclaimed!.attempt }
+    );
+    expect(savedResult?.workerId).toBe("crashed-worker-node");
+
+    const completedRes = await getDbPool().query(
+      "SELECT status FROM probe_jobs WHERE id = $1",
+      [expiredJobId]
+    );
+    expect(completedRes.rows[0].status).toBe("COMPLETED");
+  });
+
+  it("marks expired leases as FAILED after the configured attempt budget is exhausted", async () => {
+    const exhaustedJobId = `job_exhausted_${Date.now()}`;
+    await getDbPool().query(
+      `
+      INSERT INTO probe_jobs (
+        id, monitor_id, scheduled_for, scheduled_epoch, status,
+        lease_owner, lease_expires_at, attempt, max_retries, target_region
+      )
+      VALUES (
+        $1, $2, NOW() - INTERVAL '10 seconds', $3, 'LEASED',
+        'crashed-worker-node', NOW() - INTERVAL '5 seconds', 3, 3, 'us-east-local'
+      );
+    `,
+      [exhaustedJobId, monitorId, Date.now()]
+    );
+
+    await jobRepo.recoverStaleLeases();
+
+    const failedRes = await getDbPool().query(
+      "SELECT status, lease_owner, lease_expires_at FROM probe_jobs WHERE id = $1",
+      [exhaustedJobId]
+    );
+    expect(failedRes.rows[0].status).toBe("FAILED");
+    expect(failedRes.rows[0].lease_owner).toBeNull();
+    expect(failedRes.rows[0].lease_expires_at).toBeNull();
+
+    const polled = await jobRepo.pollAndLease(
+      "healthy-worker-node",
+      "us-east-local",
+      20,
+      30000
+    );
+    expect(polled.some((job) => job.id === exhaustedJobId)).toBe(false);
   });
 });
