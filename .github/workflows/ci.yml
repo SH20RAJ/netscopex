@@ -53,6 +53,10 @@ jobs:
       - name: Install Monorepo Dependencies
         run: pnpm install --frozen-lockfile
 
+
+      - name: Monorepo Production Build
+        run: pnpm build
+
       - name: Monorepo Typecheck
         run: pnpm -r typecheck
 
@@ -68,5 +72,3 @@ jobs:
       - name: Run End-to-End Reliability Lifecycle Tests
         run: npx vitest run test/e2e
 
-      - name: Monorepo Production Build
-        run: pnpm build

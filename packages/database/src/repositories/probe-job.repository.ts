@@ -85,8 +85,8 @@ export class ProbeJobRepository {
         FROM probe_jobs j
         JOIN monitors m ON m.id = j.monitor_id
         WHERE (
-          (j.status = 'PENDING' AND j.scheduled_for <= NOW())
-          OR (j.status = 'LEASED' AND j.lease_expires_at < NOW())
+          (j.status = 'PENDING' AND j.scheduled_for <= NOW() AND j.attempt < j.max_retries)
+          OR (j.status = 'LEASED' AND j.lease_expires_at <= NOW() AND j.attempt < j.max_retries)
         )
         AND (j.target_region = $1 OR j.target_region = 'any' OR $1 = 'any')
         ORDER BY j.scheduled_for ASC
@@ -101,19 +101,17 @@ export class ProbeJobRepository {
       }
 
       const jobIds = selectRes.rows.map((r) => r.id);
-      const leaseExpiresAt = new Date(Date.now() + leaseDurationMs).toISOString();
-
       await client.query(
         `
         UPDATE probe_jobs
         SET status = 'LEASED',
             lease_owner = $1,
-            lease_expires_at = $2,
+            lease_expires_at = NOW() + ($2::int * INTERVAL '1 millisecond'),
             attempt = attempt + 1,
             updated_at = NOW()
         WHERE id = ANY($3::text[]);
       `,
-        [workerId, leaseExpiresAt, jobIds]
+        [workerId, leaseDurationMs, jobIds]
       );
 
       return selectRes.rows.map((r) => ({
@@ -133,21 +131,29 @@ export class ProbeJobRepository {
     });
   }
 
-  async renewLease(jobId: string, workerId: string, leaseDurationMs = 30000): Promise<boolean> {
-    const leaseExpiresAt = new Date(Date.now() + leaseDurationMs).toISOString();
+  async renewLease(
+    jobId: string,
+    workerId: string,
+    attempt: number,
+    leaseDurationMs = 30000
+  ): Promise<boolean> {
     const res = await query(
       `
       UPDATE probe_jobs
-      SET lease_expires_at = $3,
+      SET lease_expires_at = NOW() + ($4::int * INTERVAL '1 millisecond'),
           updated_at = NOW()
-      WHERE id = $1 AND lease_owner = $2 AND status = 'LEASED';
+      WHERE id = $1
+        AND lease_owner = $2
+        AND attempt = $3
+        AND status = 'LEASED'
+        AND lease_expires_at > NOW();
     `,
-      [jobId, workerId, leaseExpiresAt]
+      [jobId, workerId, attempt, leaseDurationMs]
     );
     return (res.rowCount ?? 0) > 0;
   }
 
-  async completeJob(jobId: string, workerId: string): Promise<boolean> {
+  async completeJob(jobId: string, workerId: string, attempt: number): Promise<boolean> {
     const res = await query(
       `
       UPDATE probe_jobs
@@ -155,9 +161,13 @@ export class ProbeJobRepository {
           lease_owner = NULL,
           lease_expires_at = NULL,
           updated_at = NOW()
-      WHERE id = $1 AND (lease_owner = $2 OR lease_owner IS NULL);
+      WHERE id = $1
+        AND lease_owner = $2
+        AND attempt = $3
+        AND status = 'LEASED'
+        AND lease_expires_at > NOW();
     `,
-      [jobId, workerId]
+      [jobId, workerId, attempt]
     );
     return (res.rowCount ?? 0) > 0;
   }
@@ -165,41 +175,69 @@ export class ProbeJobRepository {
   async failJob(
     jobId: string,
     workerId: string,
-    maxRetries = 3,
+    attempt: number,
     backoffMs = 5000
   ): Promise<boolean> {
     const res = await query(
       `
       UPDATE probe_jobs
-      SET status = CASE WHEN attempt >= $3 THEN 'FAILED' ELSE 'PENDING' END,
-          scheduled_for = CASE 
-            WHEN attempt >= $3 THEN scheduled_for 
-            ELSE NOW() + ($4 || ' milliseconds')::INTERVAL 
+      SET status = CASE WHEN attempt >= max_retries THEN 'FAILED' ELSE 'PENDING' END,
+          scheduled_for = CASE
+            WHEN attempt >= max_retries THEN scheduled_for
+            ELSE NOW() + ($4::int * INTERVAL '1 millisecond')
           END,
           lease_owner = NULL,
           lease_expires_at = NULL,
           updated_at = NOW()
-      WHERE id = $1 AND lease_owner = $2;
+      WHERE id = $1
+        AND lease_owner = $2
+        AND attempt = $3
+        AND status = 'LEASED'
+        AND lease_expires_at > NOW();
     `,
-      [jobId, workerId, maxRetries, backoffMs]
+      [jobId, workerId, attempt, backoffMs]
     );
     return (res.rowCount ?? 0) > 0;
   }
 
   async recoverStaleLeases(): Promise<number> {
-    const res = await query(`
-      UPDATE probe_jobs
-      SET status = 'PENDING',
-          lease_owner = NULL,
-          lease_expires_at = NULL,
-          updated_at = NOW()
-      WHERE status = 'LEASED' AND lease_expires_at < NOW();
+    const res = await query<{
+      recovered_count: string;
+      exhausted_count: string;
+    }>(`
+      WITH stale_leases AS (
+        SELECT id
+        FROM probe_jobs
+        WHERE status = 'LEASED' AND lease_expires_at <= NOW()
+        FOR UPDATE SKIP LOCKED
+      ),
+      updated_leases AS (
+        UPDATE probe_jobs AS jobs
+        SET status = CASE
+              WHEN jobs.attempt >= jobs.max_retries THEN 'FAILED'
+              ELSE 'PENDING'
+            END,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            updated_at = NOW()
+        FROM stale_leases
+        WHERE jobs.id = stale_leases.id
+        RETURNING jobs.status
+      )
+      SELECT
+        COUNT(*) FILTER (WHERE status = 'PENDING')::text AS recovered_count,
+        COUNT(*) FILTER (WHERE status = 'FAILED')::text AS exhausted_count
+      FROM updated_leases;
     `);
-    const count = res.rowCount ?? 0;
-    if (count > 0) {
-      logger.warn({ recoveredCount: count }, "Recovered abandoned/stale probe job leases");
+    const recoveredCount = Number.parseInt(res.rows[0]?.recovered_count ?? "0", 10);
+    const exhaustedCount = Number.parseInt(res.rows[0]?.exhausted_count ?? "0", 10);
+    if (recoveredCount > 0 || exhaustedCount > 0) {
+      logger.warn(
+        { recoveredCount, exhaustedCount },
+        "Processed expired probe job leases"
+      );
     }
-    return count;
+    return recoveredCount;
   }
 
   async getQueueStats(): Promise<{

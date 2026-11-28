@@ -146,25 +146,34 @@ export class ProbeWorker {
 
         const spanContext = span.spanContext();
 
-        // Save result
-        const savedResult = await this.resultRepo.insert({
-          jobId: job.id,
-          monitorId: job.monitorId,
-          probeRegion: this.config.PROBE_REGION,
-          workerId: this.config.WORKER_ID,
-          statusCode: diag.statusCode,
-          success: diag.success,
-          timing: diag.timing,
-          headers: diag.headers,
-          bodyPreview: diag.bodyPreview,
-          error: diag.error,
-          traceId: spanContext.traceId,
-          spanId: spanContext.spanId,
-          executedAt: new Date(),
-        });
+        // Persist the result and complete the job atomically, but only if this
+        // worker still owns the exact (unexpired) lease attempt.
+        const savedResult = await this.resultRepo.insertAndCompleteLease(
+          {
+            jobId: job.id,
+            monitorId: job.monitorId,
+            probeRegion: this.config.PROBE_REGION,
+            workerId: this.config.WORKER_ID,
+            statusCode: diag.statusCode,
+            success: diag.success,
+            timing: diag.timing,
+            headers: diag.headers,
+            bodyPreview: diag.bodyPreview,
+            error: diag.error,
+            traceId: spanContext.traceId,
+            spanId: spanContext.spanId,
+            executedAt: new Date(),
+          },
+          { workerId: this.config.WORKER_ID, attempt: job.attempt }
+        );
 
-        // Mark job completed
-        await this.jobRepo.completeJob(job.id, this.config.WORKER_ID);
+        if (!savedResult) {
+          logger.warn(
+            { jobId: job.id, workerId: this.config.WORKER_ID, attempt: job.attempt },
+            "Discarding probe result because the worker no longer owns the active lease"
+          );
+          return;
+        }
 
         // Record metrics
         metrics.incCounter("probe_executions_total", 1, {
